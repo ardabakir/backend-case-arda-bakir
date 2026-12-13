@@ -1,0 +1,88 @@
+# `docker compose up` starts Postgres, Redis, the one-off migration and the API.
+# Postgres and Redis ports are published on 127.0.0.1 only, so `npm test` on the
+# host can use them but other machines on the network can't (security review S-2).
+# app/app is a local-dev default; production uses a secret store and a
+# least-privilege DB role.
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://app:app@postgres:5432/app
+  REDIS_URL: redis://redis:6379/0
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Creates the app_test database on first start.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1: check over TCP. On first init the image runs a temporary
+      # socket-only server, which must not count as healthy (review M0-4).
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U app -d app"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    # A memory cap so the cache can't grow without bound (S-2, S-6). Every key is
+    # a cache entry with a 10-minute TTL, so evicting any key is safe; LRU keeps
+    # the prompts that are actually being hit. volatile-ttl would instead drop the
+    # entries nearest expiry even when they are the hot ones.
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Runs the migrations once and exits, so N API instances never race to migrate.
+  migrate:
+    build: .
+    image: appnation-backend-case
+    command: ["node_modules/.bin/node-pg-migrate", "up", "-m", "migrations"]
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    image: appnation-backend-case
+    environment:
+      <<: *app-env
+      PORT: "3000"
+      LOG_LEVEL: info
+    ports:
+      - "3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      # Redis is optional (fail-open), so the API only waits for it to start.
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    # Covers ~2 s lock wait + 3 s provider timeout + 2 s pool wait for the
+    # finalize (PLAN.md section 11); config.ts keeps that sum under the 9 s
+    # shutdown timeout. Under a saturated pool a request can take longer; its
+    # reservation then expires through the lease.
+    stop_grace_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
